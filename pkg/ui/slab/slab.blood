@@ -647,6 +647,8 @@ pub struct Laid {
     priv memo: HostMemo
     /// Retained visual-line tables for `Scene`-owned multiline `View.editor` nodes.
     priv editor_lines: EditorLineCache = EditorLineCache {}
+    /// Bounded LRU visual-line cache for `HostText`-measured `Kind.Text` nodes.
+    priv wrap_lines: WrapLineCache = WrapLineCache {}
     priv cell_medium: bool = false
     priv viewport_w: f32 = 0.0
     priv viewport_h: f32 = 0.0
