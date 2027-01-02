@@ -1023,10 +1023,106 @@ priv fn splice_candidate_delta(
     .Ok(.Some(blood.ingest.IngestDelta { ops: move ops, pkgs: base_delta.pkgs.clone() }))
 }
 
+/// Maximum targeted re-stage rounds that drop only optional (`.Merge`/`.External`) inline
+/// `@derive(...)` edits directly tied to a `DuplicateDefinition`. If a collision still hits an
+/// active optional inline `@derive(...)` edit at the cap, one final `.AllRemaining` pass drops all
+/// remaining staged optional inline `@derive(...)` edits with a retry-limit note (matching
+/// `MAX_STUB_FAULT_ROUNDS` in `stubs.blood`) so unrelated renames are not blocked.
+priv const MAX_DERIVE_DROP_ROUNDS: u64 = 4
+
+@derive(Copy, Eq)
+priv enum DeriveDropMode {
+    CollidingOnly
+    AllRemaining
+}
+
 priv enum StagedPost {
     NoEdits
     Blocked(Vec<RewriteBlockedJson>)
-    Ready { proj: blood.ingest.NameProjector, faults: Vec<blood.ingest.LocatedFault>, collision: Option<str> }
+    DeriveDup {
+        faults: Vec<blood.ingest.LocatedFault>,
+        sites: Vec<blood.ingest.InlineDeriveSite>,
+    }
+    Ready {
+        proj: blood.ingest.NameProjector,
+        faults: Vec<blood.ingest.LocatedFault>,
+        collision: Option<str>,
+    }
+}
+
+/// Drop active `.Merge`/`.External` inline `@derive(...)` edits matching colliding entries in
+/// `sites` (or, under `.AllRemaining`, every staged optional inline `@derive(...)` edit once at
+/// least one colliding entry hits an active optional edit). Returns the count of dropped edits and
+/// leaves `drafts` untouched on `0` (including `.Local` `.Move` collisions).
+priv fn drop_derive_collisions(
+    plan: blood.rewrite.Migration.Plan, filters: [(str, str)], locs: BlockerSites,
+    sites: [blood.ingest.InlineDeriveSite], mode: DeriveDropMode,
+    mut drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+) -> u64 {
+    if sites.len() == 0 { return 0 }
+    let colliding_by_op: Map<u64, Vec<(u64, u64, str)>> = Map.new()
+    let all_by_op: Map<u64, Vec<(u64, u64, str)>> = Map.new()
+    let limit = MAX_DERIVE_DROP_ROUNDS
+    for site in sites {
+        if site.arg_span.lo >= site.arg_span.hi { continue }
+        if mode is .CollidingOnly && site.label is .None { continue }
+        let .Some(oi) = locs.op_by_path.get_cloned(site.path) else { continue }
+        if !(drafts.get_view(oi) is .Some(fp) && fp.edits.len() > 0) { continue }
+        if !matches_any_filter(site.path, filters) { continue }
+        let from = site.arg_span.lo.to_u64()
+        let to = site.arg_span.hi.to_u64()
+        match site.label {
+            .Some(lbl) => {
+                let msg = "generated `@derive` declaration `$lbl` collides with another item"
+                if mode is .AllRemaining {
+                    let slot = all_by_op.ensure(oi, [])
+                    all_by_op.push_at<u64, (u64, u64, str)>(slot, (from, to, msg.clone()))
+                }
+                let slot = colliding_by_op.ensure(oi, [])
+                colliding_by_op.push_at<u64, (u64, u64, str)>(slot, (from, to, move msg))
+            }
+            .None => {
+                let msg = "reached `@derive` collision retry limit ($limit); re-run rewrite"
+                let slot = all_by_op.ensure(oi, [])
+                all_by_op.push_at<u64, (u64, u64, str)>(slot, (from, to, move msg))
+            }
+        }
+    }
+    if colliding_by_op.len() == 0 { return 0 }
+    if mode is .AllRemaining {
+        // Probe on clones first so `.Local` `.Move` or unedited collisions never drop unrelated
+        // optional edits, and the real pass applies all pre-drop spliced spans without shifting.
+        let saw_optional = for oi in colliding_by_op.keys_view() {
+            let .Some(hits) = colliding_by_op.get_view(oi) else { continue }
+            let .Some(probe) = drafts.get_cloned(oi) else { continue }
+            if plan.drop_optional_refs(mut probe, hits.view_of()) > 0 { break true }
+        } else { false }
+        if !saw_optional { return 0 }
+    }
+    let targets = if mode is .AllRemaining { move all_by_op } else { move colliding_by_op }
+    let dropped: u64 = 0
+    for oi in targets.keys_view() {
+        let .Some(hits) = targets.get_view(oi) else { continue }
+        let .Some(fp) = drafts.remove(oi) else { continue }
+        dropped += plan.drop_optional_refs(mut fp, hits.view_of())
+        drafts.insert(oi, move fp)
+    }
+    dropped
+}
+
+priv fn decl_faults_blocked(
+    faults: [blood.ingest.LocatedFault], collision: Option<str>,
+    ops: [blood.ingest.DeltaOp], drafts: Map<u64, blood.rewrite.Migration.FilePlan>,
+    locs: BlockerSites,
+) -> Vec<RewriteBlockedJson> {
+    let blocked: Vec<RewriteBlockedJson> = []
+    if collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
+    for lf in faults { blocked.push(fault_to_blocked(lf, ops, drafts, locs)) }
+    if blocked.len() == 0 {
+        let msg = "rewritten workspace failed declaration staging"
+        blocked.push(to_blocked_json(locs.migration_path, "", .None, "", msg))
+    }
+    blocked
 }
 
 priv fn std_collision_blocker(migration_path: str, name: str) -> RewriteBlockedJson {
@@ -1057,18 +1153,20 @@ priv fn stage_candidate(
     }
     let collision = lib.first_collision(post_cand)
     let faults = std.mem.replace(mut post_cand.faults, [])
+    // `take_inline_derive_sites` is `.Some` only when declaration/companion staging stopped on a
+    // `DuplicateDefinition` touching an inline `@derive` (empty `projections`, so `collision` is
+    // `.None`, and no `projection_meta`).
+    if collision is .None && !faults.any(|lf| lf.whole_file) {
+        if post_cand.take_inline_derive_sites() is .Some(sites) {
+            return .Ok(.DeriveDup { faults, sites })
+        }
+    }
     // Keep only `retired.ext_names` in `post_proj` (for untouched `.Note`s, dropped sites, and
     // files outside `--in`); `retired.local_names` stay in `DotSnapshot.fallback`, and `verify_file`
     // overlays `external_destinations` with each rule's `expected`.
     let .Some(proj) = blood.ingest.NameProjector.new(move post_cand, retired.ext_names) else {
-        let blocked: Vec<RewriteBlockedJson> = []
-        if collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
         let ops = base_delta.ops.view_of()
-        for lf in faults { blocked.push(fault_to_blocked(lf, ops, drafts, locs)) }
-        if blocked.len() == 0 {
-            blocked.push(to_blocked_json(locs.migration_path, "", .None, "", "rewritten workspace failed declaration staging"))
-        }
-        return .Ok(.Blocked(blocked))
+        return .Ok(.Blocked(decl_faults_blocked(faults.view_of(), collision, ops, drafts, locs)))
     }
     .Ok(.Ready { proj, faults, collision })
 }
@@ -1076,8 +1174,11 @@ priv fn stage_candidate(
 /// Phase 2: splice `drafts`, run `QueryStd.stage` with `StageMeta.Projection` (overlaying
 /// `plan.external_destinations` for M2 only so absent external targets neither fail nor
 /// short-circuit derive checks), and verify every scanned file against the real post-stage
-/// `NameProjector`. If `verify_file` changes any file's edits, re-stage and re-verify once more
-/// (blocking if edits change again); once settled, block on every surviving staging fault.
+/// `NameProjector`. Duplicate-declaration faults first drop colliding `.Merge`/`.External` inline
+/// `@derive(...)` edits for up to `MAX_DERIVE_DROP_ROUNDS` targeted re-stages, plus one
+/// `.AllRemaining` fallback pass if an optional inline `@derive(...)` edit still collides. If
+/// `verify_file` changes any file's edits, re-stage and re-verify once more (at most 7 candidate
+/// stages total; blocking if edits change again); once settled, block on every surviving fault.
 priv fn verify_staged_plan(
     lib: QueryStd, base_delta: blood.ingest.IngestDelta,
     plan: blood.rewrite.Migration.Plan, scan_order: [u64],
@@ -1088,12 +1189,31 @@ priv fn verify_staged_plan(
 ) -> Result<Vec<RewriteBlockedJson>, blood.diag.Rendered> needs { std.os.Libc } {
     let ops = base_delta.ops.view_of()
     let blocked: Vec<RewriteBlockedJson> = []
-    for round in 0u64..2u64 {
+    let derive_rounds: u64 = 0
+    let verify_rounds: u64 = 0
+    loop {
         let (post_proj, post_faults, post_collision) = match stage_candidate(
             lib, base_delta, drafts, locs, filters, plan.external_destinations, retired, fmt,
         ) {
             .Ok(.NoEdits) => return .Ok([])
             .Ok(.Blocked(b)) => return .Ok(b)
+            .Ok(.DeriveDup { faults, sites }) => {
+                if derive_rounds <= MAX_DERIVE_DROP_ROUNDS {
+                    let mode: DeriveDropMode = if derive_rounds < MAX_DERIVE_DROP_ROUNDS {
+                        .CollidingOnly
+                    } else {
+                        .AllRemaining
+                    }
+                    let dropped = drop_derive_collisions(
+                        plan, filters, locs, sites.view_of(), mode, mut drafts,
+                    )
+                    if dropped > 0 {
+                        derive_rounds += 1
+                        continue
+                    }
+                }
+                return .Ok(decl_faults_blocked(faults.view_of(), .None, ops, drafts, locs))
+            }
             .Ok(.Ready { proj, faults, collision }) => (proj, faults, collision)
             .Err(err) => return .Err(err)
         }
@@ -1144,7 +1264,7 @@ priv fn verify_staged_plan(
             }
             if fp.edits != prev_edits {
                 edits_changed = true
-                if round == 1 {
+                if verify_rounds >= 1 {
                     blocked.push(to_blocked_json(unit.path, unit.text, .None, "", "rewritten edits did not settle after follow-up staging"))
                 }
             }
@@ -1165,8 +1285,8 @@ priv fn verify_staged_plan(
             }
             return .Ok(blocked)
         }
+        verify_rounds += 1
     }
-    .Ok(blocked)
 }
 
 /// Stage the already-discovered workspace in memory (no `.blood` store writes), scan matching
